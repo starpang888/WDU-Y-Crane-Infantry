@@ -177,7 +177,8 @@ void INS_Task(void)
         INS_attitude.Yaw = INS.Yaw;
         INS_attitude.YawTotalAngle = INS.YawTotalAngle;
 
-        VisionSetAltitude(INS.Yaw, INS.Pitch, INS.Roll);
+        // 注意: 本车 C 板安装方向下 INS.Roll 为云台 Pitch 轴, INS.Pitch 为云台 Roll 轴
+        VisionSetAltitude(INS.Yaw, INS.Roll, INS.Pitch);
     }
 
     // temperature control

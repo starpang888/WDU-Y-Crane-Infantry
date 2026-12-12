@@ -53,6 +53,18 @@
 #define GYRO2GIMBAL_DIR_PITCH 1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
 #define GYRO2GIMBAL_DIR_ROLL 1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
 
+// 视觉默认配置 (未接入裁判系统时的兜底值; 接入裁判系统且读到有效值后自动覆盖)
+#define VISION_DEFAULT_ENEMY_COLOR  COLOR_RED    // COLOR_BLUE=打蓝方, COLOR_RED=打红方
+#define VISION_DEFAULT_BULLET_SPEED SMALL_AMU_30 // 默认弹速 (m/s)
+#define VISION_DEFAULT_WORK_MODE    VISION_MODE_AIM
+
+// 自瞄测试常开开关:
+// - 1: 台架测试模式(无需遥控器在线、无需 SWA 下拨、无需 VRA 旋钮), 云台上电自动使能并随时响应视觉目标;
+//      未开遥控/SWA 上拨时底盘与发射机构仍强制卸力保护
+// - 0: 正式模式, 需遥控器在线 + SWA 下拨使能整车 + VRA(CH9 左旋钮) > FS_AUTO_AIM_VRA_THRESHOLD 才开启自瞄
+#define VISION_ALWAYS_ON_TEST       1
+#define FS_AUTO_AIM_VRA_THRESHOLD   200
+
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
 #if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \
     (defined(ONE_BOARD) && defined(GIMBAL_BOARD)) ||  \

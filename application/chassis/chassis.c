@@ -55,7 +55,10 @@ static Referee_Interactive_info_t ui_data; // UI数据，将底盘中的数据�
 static SuperCapInstance *cap;                                       // 超级电容
 static DJIMotorInstance *motor_lf, *motor_rf, *motor_lb, *motor_rb; // left right forward back
 
-/* 用于自旋变速策略的时间变量 */
+/* 用于自旋变速策略的时间变量  wz = BASE + AMP * sin(2π * FREQ * t)) */
+#define CHASSIS_ROTATE_WZ_BASE  500.0f // 基准角速度(中值)
+#define CHASSIS_ROTATE_WZ_AMP   200.0f // 波动幅值(需 < BASE 以保证单向旋转, 当前范围 300~700)
+#define CHASSIS_ROTATE_FREQ_HZ  0.5f   // 变速频率(Hz), 0.5Hz 即每 2 秒一个“快-慢-快”周期
 // static float t;
 
 /* 私有函数计算的中介变量,设为静态避免参数传递的开销 */
@@ -215,8 +218,10 @@ void ChassisTask()
     case CHASSIS_FOLLOW_GIMBAL_YAW: // 跟随云台,不单独设置pid,以误差角度平方为速度输出
         chassis_cmd_recv.wz = -1.5f * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle);
         break;
-    case CHASSIS_ROTATE: // 自旋,同时保持全向机动;当前wz维持定值,后续增加不规则的变速策略
-        chassis_cmd_recv.wz = 1000;
+    case CHASSIS_ROTATE: // 自旋,单频正弦变速小陀螺, 同时保持全向机动
+        float t = DWT_GetTimeline_s();
+        chassis_cmd_recv.wz = CHASSIS_ROTATE_WZ_BASE +
+                              CHASSIS_ROTATE_WZ_AMP * arm_sin_f32(2.0f * PI * CHASSIS_ROTATE_FREQ_HZ * t);
         break;
     default:
         break;

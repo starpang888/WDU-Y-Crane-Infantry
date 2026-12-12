@@ -12,6 +12,7 @@
 // bsp
 #include "bsp_dwt.h"
 #include "bsp_log.h"
+#include <math.h>
 
 // 私有宏,自动将编码器转换成角度值
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
@@ -51,6 +52,10 @@ static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
 
 static Robot_Status_e robot_state; // 机器人整体工作状态
+#if defined(USE_FS_I6X_RC) && VISION_ALWAYS_ON_TEST
+static uint8_t gimbal_feed_ready = 0u;   // 首帧云台 IMU 反馈就绪标志
+static uint8_t vision_bench_synced = 0u; // 免遥控自瞄模式下目标角已对齐当前角标志
+#endif
 
 BMI088Instance *bmi088_test; // 云台IMU
 BMI088_Data_t bmi088_data;
@@ -148,6 +153,26 @@ static void CalcOffsetAngle()
     chassis_cmd_send.offset_angle = offset;
 }
 
+/**
+ * @brief 将上位机发来的世界系绝对目标角(deg)映射到云台设定值
+ *        Yaw 做 [-180°, 180°] 最短路径过零映射后叠加到多圈 YawTotalAngle, Pitch 做软件限位
+ * @return uint8_t 1=本次由视觉有效接管, 0=视觉无效/无目标/离线
+ */
+static uint8_t ApplyVisionGimbalTarget(void)
+{
+    if (!VisionIsOnline() || vision_recv_data == NULL || vision_recv_data->target_state == NO_TARGET)
+        return 0;
+
+    if (!isfinite(vision_recv_data->yaw) || !isfinite(vision_recv_data->pitch))
+        return 0;
+
+    float yaw_diff = remainderf(vision_recv_data->yaw - gimbal_fetch_data.gimbal_imu_data.Yaw, 360.0f);
+    gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle + yaw_diff;
+    gimbal_cmd_send.pitch = vision_recv_data->pitch;
+    LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_MIN_ANGLE, PITCH_MAX_ANGLE);
+    return 1;
+}
+
 #ifndef USE_FS_I6X_RC
 /**
  * @brief 控制输入为遥控器(调试时)的模式和控制量设置
@@ -168,18 +193,18 @@ static void RemoteControlSet()
     }
 
     // 云台参数,确定云台控制数据
+    uint8_t vision_active = 0;
     if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 左侧开关状态为[中],视觉模式
     {
-        // 待添加,视觉会发来和目标的误差,同样将其转化为total angle的增量进行控制
-        // ...
+        vision_active = ApplyVisionGimbalTarget();
     }
-    // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
-    if (switch_is_down(rc_data[TEMP].rc.switch_left) || vision_recv_data->target_state == NO_TARGET)
+    // 左侧开关状态为[下],或视觉未识别到目标/离线,纯遥控器拨杆控制
+    if (!vision_active)
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
         gimbal_cmd_send.yaw += 0.005f * (float)rc_data[TEMP].rc.rocker_l_;
         gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1;
     }
-    // 云台软件限位
+    LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_MIN_ANGLE, PITCH_MAX_ANGLE);
 
     // 底盘参数,目前没有加入小陀螺(调试似乎暂时没有必要),系数需要调整
     chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_r_; // _水平方向
@@ -192,7 +217,8 @@ static void RemoteControlSet()
         ; // 弹舱舵机控制,待添加servo_motor模块,关闭
 
     // 摩擦轮控制,拨轮向上打为负,向下为正
-    if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开摩擦轮
+    if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开
+    // 摩擦轮
         shoot_cmd_send.friction_mode = FRICTION_ON;
     else
         shoot_cmd_send.friction_mode = FRICTION_OFF;
@@ -294,7 +320,8 @@ static void MouseKeySet()
  *        SWC(CH5 三档): 上=底盘不跟随+云台自由, 中=底盘跟随+云台陀螺仪, 下=小陀螺+云台陀螺仪
  *        SWA(CH6 两档): 上=急停(安全默认), 下=使能
  *        SWB(CH7 两档): 下=开摩擦轮, 上=关
- *        SWD(CH8 两档): 下=拨弹连发, 上=停
+ *        SWD(CH8 两档): 下=手动拨弹连发, 上=停
+ *        VRA(CH9 左旋钮): 顺时针拧过 FS_AUTO_AIM_VRA_THRESHOLD(>200)=开启视觉自瞄, 逆时针归零=纯手动
  */
 static void FS_RemoteControlSet()
 {
@@ -315,11 +342,21 @@ static void FS_RemoteControlSet()
         gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
     }
 
-    // 左摇杆左右(CH4, rocker_l_)控制 Yaw 增量, 左摇杆上下(CH3, rocker_l1)控制 Pitch 增量 (带 ±10 零漂死区)
-    if (abs(fs_rc_data[TEMP].rc.rocker_l_) > 10)
-        gimbal_cmd_send.yaw += 0.0005f * (float)fs_rc_data[TEMP].rc.rocker_l_;
-    if (abs(fs_rc_data[TEMP].rc.rocker_l1) > 10)
-        gimbal_cmd_send.pitch += 0.0015f * (float)fs_rc_data[TEMP].rc.rocker_l1;
+    // 自瞄测试模式常开(VISION_ALWAYS_ON_TEST=1), 正式模式由 VRA 旋钮控制; 视觉离线或未锁定目标时无缝回退左摇杆手动控制
+#if VISION_ALWAYS_ON_TEST
+    uint8_t auto_aim_req = 1u;
+#else
+    uint8_t auto_aim_req = (fs_rc_data[TEMP].rc.vra > FS_AUTO_AIM_VRA_THRESHOLD) ? 1u : 0u;
+#endif
+    uint8_t vision_active = auto_aim_req ? ApplyVisionGimbalTarget() : 0u;
+    if (!vision_active)
+    {
+        // 左摇杆左右(CH4, rocker_l_)控制 Yaw 增量, 左摇杆上下(CH3, rocker_l1)控制 Pitch 增量 (带 ±10 零漂死区)
+        if (abs(fs_rc_data[TEMP].rc.rocker_l_) > 10)
+            gimbal_cmd_send.yaw += 0.0005f * (float)fs_rc_data[TEMP].rc.rocker_l_;
+        if (abs(fs_rc_data[TEMP].rc.rocker_l1) > 10)
+            gimbal_cmd_send.pitch += 0.0015f * (float)fs_rc_data[TEMP].rc.rocker_l1;
+    }
     // 云台 Pitch 统一软件限位兜底
     LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_MIN_ANGLE, PITCH_MAX_ANGLE);
 
@@ -327,10 +364,19 @@ static void FS_RemoteControlSet()
     chassis_cmd_send.vx = -10.0f * (float)fs_rc_data[TEMP].rc.rocker_r_;
     chassis_cmd_send.vy = 10.0f * (float)fs_rc_data[TEMP].rc.rocker_r1;
 
-    // 发射机构(预留给 SWB / SWD)
+    // 发射机构: SWB 控制摩擦轮; 仅摩擦轮已开且视觉请求 AUTO_FIRE + READY_TO_FIRE 时才允许自动开火
     shoot_cmd_send.shoot_mode = SHOOT_ON;
     shoot_cmd_send.friction_mode = fs_switch_is_down(fs_rc_data[TEMP].rc.swb) ? FRICTION_ON : FRICTION_OFF;
-    shoot_cmd_send.load_mode = fs_switch_is_down(fs_rc_data[TEMP].rc.swd) ? LOAD_BURSTFIRE : LOAD_STOP;
+    uint8_t vision_auto_fire = (vision_active &&
+                                shoot_cmd_send.friction_mode == FRICTION_ON &&
+                                vision_recv_data->fire_mode == AUTO_FIRE &&
+                                vision_recv_data->target_state == READY_TO_FIRE)
+                                   ? 1u
+                                   : 0u;
+    if (fs_switch_is_down(fs_rc_data[TEMP].rc.swd) || vision_auto_fire)
+        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+    else
+        shoot_cmd_send.load_mode = LOAD_STOP;
     shoot_cmd_send.shoot_rate = 15;
 }
 #endif // !USE_FS_I6X_RC
@@ -341,27 +387,50 @@ static void FS_RemoteControlSet()
 static void EmergencyHandler()
 {
 #ifdef USE_FS_I6X_RC
-    // 遥控器离线/失控 或 SWA 未下拨(上拨为急停) -> 全部卸力急停
+    // 遥控器离线/失控 或 SWA 未下拨(上拨为急停)
     if (!FS_RemoteControlIsOnline() || !fs_switch_is_down(fs_rc_data[TEMP].rc.swa))
     {
         if (robot_state != ROBOT_STOP)
-            LOGWARNING("[CMD] emergency stop (SWA UP or RC offline)!");
+            LOGWARNING("[CMD] RC offline or SWA UP!");
         robot_state = ROBOT_STOP;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
+#if VISION_ALWAYS_ON_TEST
+        // 台架免遥控自瞄测试: 底盘和发射保持安全卸力, 云台收到首帧 IMU 后自动使能并响应上位机目标角
+        if (!gimbal_feed_ready)
+        {
+            gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        }
+        else
+        {
+            if (!vision_bench_synced)
+            {
+                gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
+                gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Roll;
+                LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_MIN_ANGLE, PITCH_MAX_ANGLE);
+                vision_bench_synced = 1u;
+            }
+            gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+            (void)ApplyVisionGimbalTarget();
+        }
+#else
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         // 急停期间实时同步 yaw/pitch 目标角为当前 IMU 角度, 防止手掰云台后重新使能时猛甩
         gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
         gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Roll;
         LIMIT_MIN_MAX(gimbal_cmd_send.pitch, PITCH_MIN_ANGLE, PITCH_MAX_ANGLE);
+#endif
     }
     else
     {
         if (robot_state != ROBOT_READY)
             LOGINFO("[CMD] SWA DOWN, robot ready!");
         robot_state = ROBOT_READY;
+#if VISION_ALWAYS_ON_TEST
+        vision_bench_synced = 0u;
+#endif
     }
 #else
     // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
@@ -397,7 +466,12 @@ void RobotCMDTask()
     chassis_fetch_data = *(Chassis_Upload_Data_s *)CANCommGet(cmd_can_comm);
 #endif // GIMBAL_BOARD
     SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
+#if defined(USE_FS_I6X_RC) && VISION_ALWAYS_ON_TEST
+    if (SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data))
+        gimbal_feed_ready = 1u;
+#else
     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
+#endif
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();
@@ -416,8 +490,14 @@ void RobotCMDTask()
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 #endif
 
-    // 设置视觉发送数据,还需增加加速度和角速度数据
-    // VisionSetFlag(chassis_fetch_data.enemy_color,,chassis_fetch_data.bullet_speed)
+    // 同步视觉状态标志位 (未接裁判系统时自动回退到 robot_def.h 中的默认敌方颜色与弹速)
+    Enemy_Color_e enemy_color = (chassis_fetch_data.enemy_color != COLOR_NONE)
+                                    ? chassis_fetch_data.enemy_color
+                                    : VISION_DEFAULT_ENEMY_COLOR;
+    Bullet_Speed_e bullet_speed = (chassis_fetch_data.bullet_speed != BULLET_SPEED_NONE)
+                                      ? chassis_fetch_data.bullet_speed
+                                      : VISION_DEFAULT_BULLET_SPEED;
+    VisionSetFlag(enemy_color, VISION_DEFAULT_WORK_MODE, bullet_speed);
 
     // 推送消息,双板通信,视觉通信等
     // 其他应用所需的控制数据在remotecontrolsetmode和mousekeysetmode中完成设置
