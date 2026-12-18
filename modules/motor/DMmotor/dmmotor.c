@@ -205,6 +205,15 @@ void DMMotorSetRef(DMMotorInstance *motor, float ref)
     motor->pid_ref = ref;
 }
 
+//普通模式下配置电机内部 20kHz MIT Kd 同位速度阻尼
+void DMMotorSetNormalMITKd(DMMotorInstance *motor, float kd, float vel_scale)
+{
+    if (motor == NULL)
+        return;
+    motor->MIT_Kd = kd;
+    motor->MIT_vel_scale = vel_scale;
+}
+
 /// @brief MIT模式下设置各种参数
 void DMMotorSetMITAngle(DMMotorInstance *motor, float angle)
 {
@@ -288,6 +297,8 @@ void DMMotorTask()
         else if (motor->working_type == NORMAL_MODE)//普通模式需要发送的控制帧
         {
             float pid_ref, pid_measure, set;
+            float mit_v_des = 0.0f;
+            float mit_kd = motor->MIT_Kd;
 
             pid_ref = motor->pid_ref;
 
@@ -309,6 +320,8 @@ void DMMotorTask()
                 if (motor_setting->feedforward_flag & SPEED_FEEDFORWARD)
                     pid_ref += *motor->speed_feedforward_ptr; //速度前馈
 
+                mit_v_des = pid_ref * motor->MIT_vel_scale; // 保存期望角速度(rad/s)供电机内部 20kHz MIT Kd 同位阻尼使用
+
                 if (motor_setting->speed_feedback_source == OTHER_FEED)//判断是否使用电机反馈
                     pid_measure = *motor->other_speed_feedback_ptr;
                 else
@@ -324,17 +337,21 @@ void DMMotorTask()
             set = pid_ref;//得到最终的控制值
 
             LIMIT_MIN_MAX(set, DM_T_MIN, DM_T_MAX);//进行限幅防止溢出
+            LIMIT_MIN_MAX(mit_v_des, DM_V_MIN, DM_V_MAX);
+            LIMIT_MIN_MAX(mit_kd, KD_MIN, KD_MAX);
 
-            //只对力矩（控制量）进行设置，其他均为0
+            // MIT_Kd == 0 时退化为纯力矩下发; > 0 时叠加电机内部 20kHz 同位速度阻尼 Kd*(v_des - v_enc)
             motor_send_mailbox.position_des = float_to_uint(0, DM_P_MIN, DM_P_MAX, 16);
-            motor_send_mailbox.velocity_des = float_to_uint(0, DM_V_MIN, DM_V_MAX, 12);
+            motor_send_mailbox.velocity_des = float_to_uint(mit_kd > 0.0f ? mit_v_des : 0.0f, DM_V_MIN, DM_V_MAX, 12);
             motor_send_mailbox.torque_des   = float_to_uint(set, DM_T_MIN, DM_T_MAX, 12);
             motor_send_mailbox.Kp           = float_to_uint(0, KP_MIN, KP_MAX, 12);
-            motor_send_mailbox.Kd           = float_to_uint(0, KD_MIN, KD_MAX, 12);
+            motor_send_mailbox.Kd           = float_to_uint(mit_kd, KD_MIN, KD_MAX, 12);
 
-            //如果电机被关闭，则清空其PID以及力矩输出
+            //如果电机被关闭，则清空其PID以及力矩/阻尼输出
             if (motor->stop_flag == MOTOR_STOP){
-                motor_send_mailbox.torque_des = float_to_uint(0, DM_T_MIN, DM_T_MAX, 12);
+                motor_send_mailbox.velocity_des = float_to_uint(0, DM_V_MIN, DM_V_MAX, 12);
+                motor_send_mailbox.torque_des   = float_to_uint(0, DM_T_MIN, DM_T_MAX, 12);
+                motor_send_mailbox.Kd           = float_to_uint(0, KD_MIN, KD_MAX, 12);
                 PIDClear(&motor->angle_PID);
                 PIDClear(&motor->speed_PID);
             }

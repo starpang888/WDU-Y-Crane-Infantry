@@ -48,22 +48,32 @@ static Subscriber_t *chassis_sub;                   // 用于订阅底盘的控�
 static Chassis_Ctrl_Cmd_s chassis_cmd_recv;         // 底盘接收到的控制命令
 static Chassis_Upload_Data_s chassis_feedback_data; // 底盘回传的反馈数据
 
-static PIDInstance buffer_PID;             // 用于底盘的缓冲能量PID
+static PIDInstance buffer_PID;             // 用于底盘的缓冲能量PID (接入裁判系统后自动生效)
+static PIDInstance follow_PID;             // 底盘跟随云台角度PD环 (deg -> wz)
 static referee_info_t *referee_data;       // 用于获取裁判系统的数据
 static Referee_Interactive_info_t ui_data; // UI数据，将底盘中的数据传入此结构体的对应变量中，UI会自动检测是否变化，对应显示UI
 
 static SuperCapInstance *cap;                                       // 超级电容
 static DJIMotorInstance *motor_lf, *motor_rf, *motor_lb, *motor_rb; // left right forward back
 
-/* 用于自旋变速策略的时间变量  wz = BASE + AMP * sin(2π * FREQ * t)) */
-#define CHASSIS_ROTATE_WZ_BASE  500.0f // 基准角速度(中值)
-#define CHASSIS_ROTATE_WZ_AMP   200.0f // 波动幅值(需 < BASE 以保证单向旋转, 当前范围 300~700)
-#define CHASSIS_ROTATE_FREQ_HZ  0.5f   // 变速频率(Hz), 0.5Hz 即每 2 秒一个“快-慢-快”周期
-// static float t;
+/* 用于自旋变速策略的时间变量  wz = (BASE + AMP * sin(2π * FREQ * t)) * trans_scale * rotor_dynamic_scale */
+#define CHASSIS_ROTATE_WZ_BASE          500.0f  // 基准角速度(中值)
+#define CHASSIS_ROTATE_WZ_AMP           200.0f  // 波动幅值(需 < BASE 以保证单向旋转, 当前范围 300~700)
+#define CHASSIS_ROTATE_FREQ_HZ          0.5f    // 变速频率(Hz), 0.5Hz 即每 2 秒一个“快-慢-快”周期
+#define CHASSIS_ROTATE_TRANS_MIN_SCALE  0.65f   // 满平移输入时小陀螺转速缩放下限, 防止无超电边走边转走不动
+#define CHASSIS_ROTATE_DYN_MIN_SCALE    0.55f   // 触发功率限幅/低缓冲能量时小陀螺动态缩放下限
+#define CHASSIS_ROTATE_SCALE_LPF_ALPHA  0.15f   // 动态缩放一阶低通滤波系数 (200Hz下时间常数约33ms)
+#define CHASSIS_TRANS_MAX_CMD           6600.0f // 满摇杆平移速度参考值 (对应 robot_cmd.c 中 10.0f * 660)
+#define CHASSIS_DEFAULT_POWER_LIMIT_W   80.0f   // 未接入裁判系统时的默认底盘功率上限 (W)
+#define CHASSIS_BUFFER_TARGET_J         50.0f   // 无超电裁判系统缓冲能量保护目标值 (满值 60J)
+#define CHASSIS_BUFFER_LOW_J            35.0f   // 小陀螺缓冲降速低阈值 (J)
+#define CHASSIS_BUFFER_HIGH_J           55.0f   // 小陀螺缓冲降速高阈值 (J)
 
 /* 私有函数计算的中介变量,设为静态避免参数传递的开销 */
 static float chassis_vx, chassis_vy;      // 将云台系的速度投影到底盘
 static Chassis_Wheel_Speed_s wheel_speed; // 底盘正运动学解算后的四轮目标速度,待进行限幅
+static float rotor_dynamic_scale = 1.0f;  // 小陀螺动态降速缩放系数 [0.55, 1.0] (观测/调试用)
+static chassis_mode_e last_chassis_mode = CHASSIS_ZERO_FORCE;
 
 void ChassisInit()
 {
@@ -72,10 +82,10 @@ void ChassisInit()
         .can_init_config.can_handle = &hcan1,
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = 6.0, // 4.5
-                .Ki = 1.5,   // 0
-                .Kd = 0,   // 0
-                .IntegralLimit = 3000,
+                .Kp = 9.0f, // mcu-pid-tuner 落地辨识 + 实车防甩尾定稿 (原 6.0)
+                .Ki = 2.0f, // 温和积分防 80W 限功率段不对称饱和 (原 1.5)
+                .Kd = 0,    // 0
+                .IntegralLimit = 800.0f, // 收紧单轮积分上限防松手残余偏航力矩 (原 3000)
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .MaxOut = 15000,
                 .Output_LPF_RC = 0.3,
@@ -109,14 +119,26 @@ void ChassisInit()
 
     //referee_data = UITaskInit(&huart6, &ui_data); // 裁判系统初始化,会同时初始化UI
 
-/* Buffer环暂未测试，逻辑是计算期望buffer与实际buffer的差值，转换为冗余的功率，todo：输入给功率控制部分，待完善 */
+    /* 底盘跟随云台角度 PD 环 (替代原二次非线性比例, 急停不甩尾且支持在线调参) */
+    PID_Init_Config_s follow_pid_conf = {
+        .Kp = 12.0f,                 // 跟随比例增益 (温和跟转, 避免小偏角猛拽车尾)
+        .Ki = 0.0f,                  // 底盘跟随不加积分, 防止顶墙/平移时积分饱和
+        .Kd = 1.0f,                  // 微分先行阻尼, 抑制跟随回正过冲甩尾
+        .DeadBand = 2.0f,            // ±2° 角度死区, 起步/急停微偏不瞎拉扯
+        .Derivative_LPF_RC = 0.025f, // 微分一阶低通滤波, 抑制200Hz采样毛刺
+        .Improve = PID_Derivative_On_Measurement | PID_DerivativeFilter,
+        .MaxOut = 800.0f,            // 最大跟随旋转命令限幅
+    };
+    PIDInit(&follow_PID, &follow_pid_conf);
+
+    /* 缓冲能量 PID (无超电时接入裁判系统自动生效: buffer 低于 50J 时动态下调底盘功率上限) */
     PID_Init_Config_s Buffer_pid_conf = {
-        .Kp = 0.1,
-        .Ki = 0,
-        .Kd = 0,
-        .IntegralLimit = 1000,
-        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-        .MaxOut = 1000,
+        .Kp = 1.5f,
+        .Ki = 0.0f,
+        .Kd = 0.0f,
+        .DeadBand = 2.0f,
+        .Improve = PID_IMPROVE_NONE,
+        .MaxOut = 35.0f,
     };
     PIDInit(&buffer_PID, &Buffer_pid_conf); // 缓冲能量PID初始化
     SuperCap_Init_Config_s cap_conf = {
@@ -159,7 +181,7 @@ static void LimitChassisOutput()
 {
     // 功率限制待添加
     // referee_data->PowerHeatData.chassis_power;
-    // referee_data->PowerHeatData.chassis_power_buffer;
+    // referee_data->PowerHeatData.buffer_energy;
 
     // 完成功率限制后进行电机参考输入设定
     DJIMotorSetRef(motor_lf, wheel_speed.lf);
@@ -192,8 +214,32 @@ void ChassisTask()
     chassis_cmd_recv = *(Chassis_Ctrl_Cmd_s *)CANCommGet(chasiss_can_comm);
 #endif // CHASSIS_BOARD
 
-    // SetPowerLimit(referee_data->GameRobotState.chassis_power_limit); // 启用裁判系统后再取消注释(否则 referee_data 为 NULL)
-    SetPowerLimit(80.0f);//无裁判系统时设置功率限制为80W
+    // 功率上限计算: 接入裁判系统后自动结合 chassis_power_limit 与 buffer_PID 闭环保缓冲; 未接入时默认 80W
+    float power_limit_w = CHASSIS_DEFAULT_POWER_LIMIT_W;
+    if (referee_data != NULL && referee_data->GameRobotState.chassis_power_limit > 1U)
+    {
+        power_limit_w = (float)referee_data->GameRobotState.chassis_power_limit;
+        float buf_j = (float)referee_data->PowerHeatData.buffer_energy;
+        if (buf_j < CHASSIS_BUFFER_TARGET_J)
+        {
+            float reduce_w = PIDCalculate(&buffer_PID, buf_j, CHASSIS_BUFFER_TARGET_J);
+            if (reduce_w > 0.0f)
+                power_limit_w -= reduce_w;
+            if (power_limit_w < 25.0f)
+                power_limit_w = 25.0f;
+        }
+    }
+    SetPowerLimit(power_limit_w);
+
+    if (chassis_cmd_recv.chassis_mode != last_chassis_mode)
+    {
+        PIDClear(&follow_PID);
+        follow_PID.Last_Measure = chassis_cmd_recv.offset_angle;
+        if (chassis_cmd_recv.chassis_mode != CHASSIS_ROTATE)
+            rotor_dynamic_scale = 1.0f;
+        last_chassis_mode = chassis_cmd_recv.chassis_mode;
+    }
+
     if (chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE)
     { // 如果出现重要模块离线或遥控器设置为急停,让电机停止
         DJIMotorStop(motor_lf);
@@ -215,14 +261,51 @@ void ChassisTask()
     case CHASSIS_NO_FOLLOW: // 底盘不旋转,但维持全向机动,一般用于调整云台姿态
         chassis_cmd_recv.wz = 0;
         break;
-    case CHASSIS_FOLLOW_GIMBAL_YAW: // 跟随云台,不单独设置pid,以误差角度平方为速度输出
-        chassis_cmd_recv.wz = -1.5f * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle);
+    case CHASSIS_FOLLOW_GIMBAL_YAW: // 跟随云台: 角度 PD 环 (带 ±180° 跳变保护, 急停不甩尾)
+        if (fabsf(chassis_cmd_recv.offset_angle - follow_PID.Last_Measure) > 90.0f)
+        {
+            PIDClear(&follow_PID);
+            follow_PID.Last_Measure = chassis_cmd_recv.offset_angle;
+        }
+        chassis_cmd_recv.wz = PIDCalculate(&follow_PID, chassis_cmd_recv.offset_angle, 0.0f);
         break;
-    case CHASSIS_ROTATE: // 自旋,单频正弦变速小陀螺, 同时保持全向机动
+    case CHASSIS_ROTATE: // 自旋: 正弦变速小陀螺 + 平移让功率缩放 + 限功率/缓冲能量动态降速
+    {
         float t = DWT_GetTimeline_s();
-        chassis_cmd_recv.wz = CHASSIS_ROTATE_WZ_BASE +
-                              CHASSIS_ROTATE_WZ_AMP * arm_sin_f32(2.0f * PI * CHASSIS_ROTATE_FREQ_HZ * t);
+        float wz_raw = CHASSIS_ROTATE_WZ_BASE +
+                       CHASSIS_ROTATE_WZ_AMP * arm_sin_f32(2.0f * PI * CHASSIS_ROTATE_FREQ_HZ * t);
+
+        // 1. 平移让渡系数: 叠加平移摇杆时平滑压低小陀螺转速, 保证无超电边走边转不卡顿
+        float trans_mag = sqrtf(chassis_cmd_recv.vx * chassis_cmd_recv.vx +
+                                chassis_cmd_recv.vy * chassis_cmd_recv.vy);
+        float trans_ratio = trans_mag / CHASSIS_TRANS_MAX_CMD;
+        LIMIT_MIN_MAX(trans_ratio, 0.0f, 1.0f);
+        float trans_scale = 1.0f - (1.0f - CHASSIS_ROTATE_TRANS_MIN_SCALE) * trans_ratio;
+
+        // 2. 功率限幅 + 缓冲能量动态降速 (一阶低通平滑)
+        float limit_scale = 1.0f;
+        if (PowerControlIsLimited())
+        {
+            limit_scale = PowerControlGetScaleRatio();
+            LIMIT_MIN_MAX(limit_scale, CHASSIS_ROTATE_DYN_MIN_SCALE, 1.0f);
+        }
+        float buffer_scale = 1.0f;
+        if (referee_data != NULL)
+        {
+            float buf_j = (float)referee_data->PowerHeatData.buffer_energy;
+            float buf_norm = (buf_j - CHASSIS_BUFFER_LOW_J) / (CHASSIS_BUFFER_HIGH_J - CHASSIS_BUFFER_LOW_J);
+            LIMIT_MIN_MAX(buf_norm, 0.0f, 1.0f);
+            buffer_scale = CHASSIS_ROTATE_DYN_MIN_SCALE +
+                           (1.0f - CHASSIS_ROTATE_DYN_MIN_SCALE) * buf_norm;
+        }
+        float target_dyn_scale = limit_scale * buffer_scale;
+        LIMIT_MIN_MAX(target_dyn_scale, CHASSIS_ROTATE_DYN_MIN_SCALE, 1.0f);
+        rotor_dynamic_scale += (target_dyn_scale - rotor_dynamic_scale) * CHASSIS_ROTATE_SCALE_LPF_ALPHA;
+        LIMIT_MIN_MAX(rotor_dynamic_scale, CHASSIS_ROTATE_DYN_MIN_SCALE, 1.0f);
+
+        chassis_cmd_recv.wz = wz_raw * trans_scale * rotor_dynamic_scale;
         break;
+    }
     default:
         break;
     }

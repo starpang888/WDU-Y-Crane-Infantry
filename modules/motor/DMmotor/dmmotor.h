@@ -8,7 +8,7 @@
 //以下宏定义在第一次使用DM框架时请务必根据实际情况更改
 
 #define DM_MOTOR_CNT 6 //达妙电机注册数量最大值
-#define DM_TASK_CYCLE 2 //达妙任务运行周期，决定控制频率，PID计算频率以及电机反馈频率，必须为整数，单位为ms，推荐值为2
+#define DM_TASK_CYCLE 1 //达妙任务运行周期(ms): 1=1000Hz (CAN1/CAN2独立承载Yaw/Pitch, 降低闭环延迟)
 
 //以下为位置，速度，力矩的映射范围，电机第一次使用时一定要配合实际情况以及DM调试助手修改
 #define DM_P_MIN (-3.14159265358979f)
@@ -81,12 +81,13 @@ typedef struct
     float *force_feedforward_ptr;
     float pid_ref;
 
-    //MIT模式配置的参数
+    //MIT模式配置的参数 (普通模式下若 MIT_Kd > 0 亦复用为电机内部 20kHz 同位速度阻尼)
     float MIT_ref_angle;
     float MIT_ref_speed;
     float MIT_ref_torque;
     float MIT_Kp;
     float MIT_Kd;
+    float MIT_vel_scale; // 普通模式 MIT Kd 阻尼的速度目标缩放 (1.0=跟随期望角速度, 0.0=纯被动阻尼)
 
     int rx_refresh_dt;//用于通过实时观测变量来监测总线通信质量不参与通信超时的判断（看门狗依赖DM内置的timeout）
     //如果观察该变量大于等于2，则说明通信质量低，请检查布线是否规范，总线负载是否过高
@@ -132,6 +133,14 @@ void DMMotorOuterLoop(DMMotorInstance *motor, Closeloop_Type_e closeloop_type);
  * @param type 反馈类型
  */
 void DMMotorChangeFeed(DMMotorInstance *motor, Closeloop_Type_e loop, Feedback_Source_e type);
+
+/**
+ * @brief 普通模式下启用/调节电机内部 20kHz MIT Kd 同位速度阻尼 (tau_motor = tau_pid + Kd*(vel_scale*v_ref - v_enc))
+ * @param motor 对应的电机实例
+ * @param kd 内部阻尼系数 [0, KD_MAX], 0 表示退化为纯力矩下发
+ * @param vel_scale 期望角速度缩放 (1.0 主动跟踪无拖动, 0.0 纯被动阻尼)
+ */
+void DMMotorSetNormalMITKd(DMMotorInstance *motor, float kd, float vel_scale);
 
 /**
  * @brief MIT模式注册函数

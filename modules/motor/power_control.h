@@ -36,7 +36,24 @@ void PowerControl(void);
 /**
  * @brief 设置电机功率限制
  *
- * @param power_limit 功率限制值
+ * @param power_limit 功率限制值 (W)
  */
 void SetPowerLimit(float power_limit);
+
+/**
+ * @brief 查询上一周期是否触发了功率限制
+ *
+ * @return uint8_t 1=触发限幅, 0=未限幅
+ */
+uint8_t PowerControlIsLimited(void);
+
+/**
+ * @brief 查询上一周期功率限幅后的电流缩放比例 (限幅后绝对电流和 / 原始需求绝对电流和), 范围 [0, 1]
+ */
+float PowerControlGetScaleRatio(void);
+
+/**
+ * @brief 查询上一周期限幅下发后的估算底盘总功率 (W)
+ */
+float PowerControlGetEstPower(void);
 #endif // !DJI_MOTOR_H
