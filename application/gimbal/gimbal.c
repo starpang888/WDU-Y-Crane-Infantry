@@ -20,8 +20,8 @@ typedef struct
 } Pitch_FF_s;
 
 static Pitch_FF_s pitch_ff = {
-    .grav_cos_nm = -0.0529f,
-    .grav_sin_nm = 0.3210f,
+    .grav_cos_nm = -0.18f, // 1kHz USB 虚拟自瞄双向阶跃对称标定定稿 (消除上下不对称)
+    .grav_sin_nm = 0.0f,
     .friction_ff_nm = 0.0f, // 200Hz 摩擦前馈会引入低采样高刚度自激, 已关闭
     .friction_vth = 0.15f,
 };
@@ -48,9 +48,9 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 0.75f,  // 1kHz 运动态抗扰寻优定稿 (原 0.5)
+                .Kp = 0.68f, // 1kHz 静音+抗扰平衡定稿 (原 0.75)
                 .Ki = 0,
-                .Kd = 0.004f, // 配合更高 speed_Kp 抑制微分噪声 (原 0.01)
+                .Kd = 0.0f,  // 关闭 1kHz 无滤波外环微分, 避免放大高频嗡嗡声 (由内环 Gyro[2] 提供速度阻尼)
                 .DeadBand = 0.05, // 缩小自瞄/定位死区 (原 0.3)
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 3,
@@ -58,12 +58,12 @@ void GimbalInit()
                 .MaxOut = 8,
             },
             .speed_PID = {
-                .Kp = 5.5f,  // 1kHz 运动态抗扰加硬定稿 (原 2.0)
-                .Ki = 12.0f, // 抗底盘冲击/小陀螺扰动积分 (原 0.3)
+                .Kp = 4.2f, // 落在已验证静音的 4.0 附近, 避免 5.5 高频自激
+                .Ki = 8.0f, // 快速抵消底盘冲击/小陀螺扰动积分
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 3.0f, // 覆盖实测 1.79 N·m 运动扰动并留足余量
-                .MaxOut = 8.0f,        // 释放 DM4310 瞬态峰值抗扰能力 (原 6.0)
+                .IntegralLimit = 2.5f, // 覆盖实测 1.79 N·m 运动扰动并留足余量
+                .MaxOut = 8.0f,        // 释放 DM4310 瞬态峰值抗扰能力
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
             // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
@@ -87,7 +87,7 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 0.60f, // mcu-pid-tuner 1kHz + 20kHz MIT Kd 联合寻优定稿 (原 0.5)
+                .Kp = 0.70f, // 1kHz USB 虚拟自瞄 + 20kHz MIT Kd 联合实测定稿 (R6)
                 .Ki = 0,
                 .Kd = 0,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -95,11 +95,11 @@ void GimbalInit()
                 .MaxOut = 6,
             },
             .speed_PID = {
-                .Kp = 0.50f, // 配合电机内部 20kHz MIT Kd 同位阻尼, IMU 速度环保守远离 0.80 谐振上限
-                .Ki = 7.5f,  // 末段静摩擦脱粘积分 (mcu-pid-tuner 寻优定稿)
+                .Kp = 0.60f, // 配合电机内部 20kHz MIT Kd 同位阻尼, 静音且主动跟踪刚度更足
+                .Ki = 9.0f,  // 末段静摩擦脱粘积分 (1kHz 实测 R6 定稿)
                 .Kd = 0,     // 0
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 0.40f, // 重力已由前馈补偿, 收紧积分限幅彻底消除急停回弹
+                .IntegralLimit = 0.75f, // 覆盖静摩擦与残差不饱和, 4边10°阶跃稳进0.09°
                 .MaxOut = 6.0f,         // 力矩限幅(N·m)
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->Roll,
@@ -120,7 +120,7 @@ void GimbalInit()
     // 电机对total_angle闭环,上电时为零,会保持静止,收到遥控器数据再动
     yaw_motor = DMMotorInit(&yaw_config);
     pitch_motor = DMMotorInit(&pitch_config);
-    DMMotorSetNormalMITKd(pitch_motor, 1.40f, 0.55f); // Pitch 电机内部 20kHz MIT Kd 同位阻尼 (mcu-pid-tuner 寻优定稿: Kd=1.40, vel_scale=0.55)
+    DMMotorSetNormalMITKd(pitch_motor, 1.85f, 0.54f); // Pitch 电机内部 20kHz MIT Kd 同位阻尼 (1kHz 虚拟自瞄 R6 定稿: Kd=1.85, vel_scale=0.54)
 
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     gimbal_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));

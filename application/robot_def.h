@@ -59,11 +59,10 @@
 #define VISION_DEFAULT_WORK_MODE    VISION_MODE_AIM
 
 // 自瞄测试常开开关:
-// - 1: 台架测试模式(无需遥控器在线、无需 SWA 下拨、无需 VRA 旋钮), 云台上电自动使能并随时响应视觉目标;
+// - 1: 台架测试模式(无需遥控器在线、无需 SWA/SWB 下拨), 云台上电自动使能并随时响应视觉目标;
 //      未开遥控/SWA 上拨时底盘与发射机构仍强制卸力保护
-// - 0: 正式模式, 需遥控器在线 + SWA 下拨使能整车 + VRA(CH9 左旋钮) > FS_AUTO_AIM_VRA_THRESHOLD 才开启自瞄
-#define VISION_ALWAYS_ON_TEST       1
-#define FS_AUTO_AIM_VRA_THRESHOLD   200
+// - 0: 正式模式, 需遥控器在线 + SWA 下拨使能整车 + SWB 下拨才开启自瞄
+#define VISION_ALWAYS_ON_TEST       0
 
 // 检查是否出现主控板定义冲突,只允许一个开发板定义存在,否则编译会自动报错
 #if (defined(ONE_BOARD) && defined(CHASSIS_BOARD)) || \

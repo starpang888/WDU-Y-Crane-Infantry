@@ -315,13 +315,16 @@ static void MouseKeySet()
     }
 }
 #else
+static uint8_t vra_single_armed = 0; // 1=VRA 已在左区停过, 允许下一次拧到中位触发 1 次单发
+static uint8_t vra_burst_active = 0; // 连发滞回状态 (防止在阈值边界反复跳变)
+
 /**
- * @brief 富斯 FS-i6X 遥控器控制逻辑 (仅在 SWA 下拨使能且在线时调用)
+ * @brief 富斯 FS-i6X 遥控器控制逻辑 (与哨兵统一键位, 仅在 SWA 下拨使能且在线时调用)
  *        SWC(CH5 三档): 上=底盘不跟随+云台自由, 中=底盘跟随+云台陀螺仪, 下=小陀螺+云台陀螺仪
  *        SWA(CH6 两档): 上=急停(安全默认), 下=使能
- *        SWB(CH7 两档): 下=开摩擦轮, 上=关
- *        SWD(CH8 两档): 下=手动拨弹连发, 上=停
- *        VRA(CH9 左旋钮): 顺时针拧过 FS_AUTO_AIM_VRA_THRESHOLD(>200)=开启视觉自瞄, 逆时针归零=纯手动
+ *        SWB(CH7 两档): 上=纯手动云台, 下=开启视觉自瞄(底盘仍由右摇杆+SWC控制)
+ *        SWD(CH8 两档): 下=开摩擦轮, 上=关摩擦轮
+ *        VRA(CH9 左旋钮): 左拧(<-180)=停并上膛, 中位(-120~250)=上升沿触发单发, 右拧(>320, 滞回>250)=连发
  */
 static void FS_RemoteControlSet()
 {
@@ -342,11 +345,11 @@ static void FS_RemoteControlSet()
         gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
     }
 
-    // 自瞄测试模式常开(VISION_ALWAYS_ON_TEST=1), 正式模式由 VRA 旋钮控制; 视觉离线或未锁定目标时无缝回退左摇杆手动控制
+    // 自瞄开关: 测试宏常开(VISION_ALWAYS_ON_TEST=1), 正式模式由 SWB 下拨开启; 视觉离线或无目标时无缝回退左摇杆手动控制
 #if VISION_ALWAYS_ON_TEST
     uint8_t auto_aim_req = 1u;
 #else
-    uint8_t auto_aim_req = (fs_rc_data[TEMP].rc.vra > FS_AUTO_AIM_VRA_THRESHOLD) ? 1u : 0u;
+    uint8_t auto_aim_req = fs_switch_is_down(fs_rc_data[TEMP].rc.swb) ? 1u : 0u;
 #endif
     uint8_t vision_active = auto_aim_req ? ApplyVisionGimbalTarget() : 0u;
     if (!vision_active)
@@ -364,20 +367,50 @@ static void FS_RemoteControlSet()
     chassis_cmd_send.vx = -10.0f * (float)fs_rc_data[TEMP].rc.rocker_r_;
     chassis_cmd_send.vy = 10.0f * (float)fs_rc_data[TEMP].rc.rocker_r1;
 
-    // 发射机构: SWB 控制摩擦轮; 仅摩擦轮已开且视觉请求 AUTO_FIRE + READY_TO_FIRE 时才允许自动开火
+    // 发射机构: SWD 控制摩擦轮(下=开, 上=关); VRA 控制手动拨弹(左停/中单发/右连发)
     shoot_cmd_send.shoot_mode = SHOOT_ON;
-    shoot_cmd_send.friction_mode = fs_switch_is_down(fs_rc_data[TEMP].rc.swb) ? FRICTION_ON : FRICTION_OFF;
-    uint8_t vision_auto_fire = (vision_active &&
-                                shoot_cmd_send.friction_mode == FRICTION_ON &&
-                                vision_recv_data->fire_mode == AUTO_FIRE &&
-                                vision_recv_data->target_state == READY_TO_FIRE)
-                                   ? 1u
-                                   : 0u;
-    if (fs_switch_is_down(fs_rc_data[TEMP].rc.swd) || vision_auto_fire)
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-    else
-        shoot_cmd_send.load_mode = LOAD_STOP;
+    shoot_cmd_send.friction_mode = fs_switch_is_down(fs_rc_data[TEMP].rc.swd) ? FRICTION_ON : FRICTION_OFF;
+    shoot_cmd_send.load_mode = LOAD_STOP;
     shoot_cmd_send.shoot_rate = 15;
+
+    int16_t vra = fs_rc_data[TEMP].rc.vra;
+    if (vra < -180)
+    {
+        // 左区(逆时针): 停转并重新上膛, 允许下一次拧到中位触发单发
+        vra_single_armed = 1;
+        vra_burst_active = 0;
+    }
+    else if (vra >= -120 && vra <= 250)
+    {
+        // 中位区: 仅在从左区拧入的边沿触发一次单发; 从右区连发退回时不误触发单发
+        vra_burst_active = 0;
+        if (vra_single_armed)
+        {
+            shoot_cmd_send.load_mode = LOAD_1_BULLET;
+            vra_single_armed = 0;
+        }
+    }
+    else if (vra > 320 || (vra_burst_active && vra > 250))
+    {
+        // 右区(顺时针): 持续连发 (滞回区 250~320 防边界抖动)
+        vra_burst_active = 1;
+        vra_single_armed = 0;
+        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+    }
+    else
+    {
+        // [-180, -120) 滞回带: 保持停转且不改单发上膛状态
+        vra_burst_active = 0;
+    }
+
+    // 视觉自动开火互锁: 仅当摩擦轮已开(SWD下拨) + 视觉接管中 + AUTO_FIRE + READY_TO_FIRE 时触发连发
+    if (vision_active &&
+        shoot_cmd_send.friction_mode == FRICTION_ON &&
+        vision_recv_data->fire_mode == AUTO_FIRE &&
+        vision_recv_data->target_state == READY_TO_FIRE)
+    {
+        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+    }
 }
 #endif // !USE_FS_I6X_RC
 
@@ -393,6 +426,8 @@ static void EmergencyHandler()
         if (robot_state != ROBOT_STOP)
             LOGWARNING("[CMD] RC offline or SWA UP!");
         robot_state = ROBOT_STOP;
+        vra_single_armed = 0;
+        vra_burst_active = 0;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
